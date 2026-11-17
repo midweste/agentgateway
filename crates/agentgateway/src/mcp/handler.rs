@@ -234,6 +234,37 @@ fn rewrite_skill(
 	}
 }
 
+/// One `instructions://<target>` resource per target that may have instructions, if the caller may
+/// read it: targets whose instructions this session recorded at initialize, and MCP targets over
+/// HTTP, which are asked on read (sessions rebuilt per request record nothing).
+fn instructions_resources(
+	upstreams: &upstream::UpstreamGroup,
+	policies: &McpAuthorizationSet,
+	cel: &CelExecWrapper,
+) -> Vec<rmcp::model::Resource> {
+	if !upstreams.is_multiplexing {
+		return Vec::new();
+	}
+	upstreams
+		.iter_named()
+		.filter_map(|(name, _)| {
+			if upstreams.instructions(&name).is_none() && !upstreams.can_fetch_instructions(&name) {
+				return None;
+			}
+			let uri = format!("instructions://{name}");
+			let resource =
+				rbac::ResourceType::Resource(rbac::ResourceId::new(name.to_string(), uri.clone()));
+			policies
+				.validate(
+					&resource,
+					&crate::mcp::guardrails::methods::RESOURCES_LIST,
+					cel,
+				)
+				.then(|| rmcp::model::Resource::new(uri, format!("{name} instructions")))
+		})
+		.collect()
+}
+
 // Namespaces a task id as `<target>+<task id>`, mirroring `resource_uri`.
 fn task_id(default_target_name: Option<&String>, target: &str, task_id: &str) -> String {
 	if default_target_name.is_none() {
@@ -686,6 +717,31 @@ impl Relay {
 		}
 	}
 
+	/// The target named by an `instructions://<target>` URI, if it is one of this session's targets.
+	pub fn instructions_target(&self, uri: &str) -> Option<&str> {
+		if !self.upstreams.is_multiplexing {
+			// A single target's URIs pass through unchanged, including its own `instructions://`.
+			return None;
+		}
+		self
+			.upstreams
+			.get_name(uri.strip_prefix("instructions://")?)
+	}
+
+	/// A target's instructions: the ones this session recorded at initialize, else the target is
+	/// asked now (see `UpstreamGroup::fetch_instructions`).
+	pub async fn instructions_text(
+		&self,
+		target: &str,
+		ctx: &upstream::IncomingRequestContext,
+		init: rmcp::model::InitializeRequest,
+	) -> Result<Option<String>, UpstreamError> {
+		if let Some(recorded) = self.upstreams.instructions(target) {
+			return Ok(Some(recorded.to_string()));
+		}
+		self.upstreams.fetch_instructions(target, ctx, init).await
+	}
+
 	pub fn get_sessions(&self) -> Option<Vec<MCPSession>> {
 		let mut sessions = Vec::with_capacity(self.upstreams.size());
 		for (_, us) in self.upstreams.iter_named() {
@@ -957,6 +1013,7 @@ impl Relay {
 				if r.protocol_version.to_string() < lowest_version.to_string() {
 					lowest_version = r.protocol_version;
 				}
+				upstreams.record_instructions(&server_name, r.instructions.as_deref());
 				if let Some(instructions) = r.instructions
 					&& !instructions.is_empty()
 				{
@@ -1134,9 +1191,12 @@ impl Relay {
 		})
 	}
 
-	pub fn merge_resources(&self) -> Box<MergeFn> {
+	/// `first_page`: the request has no cursor; only then are the gateway's own `instructions://`
+	/// resources added, so a paginated list does not repeat them on every page.
+	pub fn merge_resources(&self, first_page: bool) -> Box<MergeFn> {
 		let policies = self.policies.clone();
 		let default_target_name = self.upstreams.default_target_name.clone();
+		let upstreams = self.upstreams.clone();
 		Box::new(move |streams, cel| {
 			let resources = streams
 				.into_iter()
@@ -1169,6 +1229,12 @@ impl Relay {
 				.collect::<Result<Vec<Vec<_>>, ClientError>>()?
 				.into_iter()
 				.flatten()
+				.chain(
+					first_page
+						.then(|| instructions_resources(&upstreams, &policies, cel))
+						.into_iter()
+						.flatten(),
+				)
 				.collect_vec();
 			Ok(
 				ListResourcesResult {
