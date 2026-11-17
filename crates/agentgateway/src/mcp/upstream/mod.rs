@@ -529,6 +529,8 @@ pub(crate) struct UpstreamGroup {
 	// per-target set of capabilities; we record the capabilities from a legacy
 	// target's initialize response so a modern client can see them in discover.
 	extensions: Arc<RwLock<HashMap<Strng, ExtensionCapabilities>>>,
+	// per-target instructions from initialize, served as `instructions://<target>` resources.
+	instructions: Arc<RwLock<HashMap<Strng, Strng>>>,
 
 	// If we have one target and prefixMode is not Always, names and URIs pass
 	// through unchanged and all calls route to this target.
@@ -576,6 +578,7 @@ impl UpstreamGroup {
 			client,
 			by_name: IndexMap::new(),
 			extensions: prev.map(|p| p.extensions.clone()).unwrap_or_default(),
+			instructions: prev.map(|p| p.instructions.clone()).unwrap_or_default(),
 			default_target_name,
 			is_multiplexing,
 			all_targets_conditioned_out,
@@ -709,6 +712,98 @@ impl UpstreamGroup {
 				.or_else(|| store.get(name))
 				.map(|ext| (name.as_str(), ext))
 		}))
+	}
+
+	/// Keeps a target's instructions from initialize. `None` or empty forgets earlier ones, so a
+	/// target that stops sending instructions on re-initialize is no longer listed.
+	pub(crate) fn record_instructions(&self, target: &str, instructions: Option<&str>) {
+		let mut store = self.instructions.write().expect("write lock");
+		match instructions.filter(|i| !i.is_empty()) {
+			Some(i) => {
+				store.insert(strng::new(target), strng::new(i));
+			},
+			None => {
+				store.remove(target);
+			},
+		}
+	}
+
+	pub(crate) fn instructions(&self, target: &str) -> Option<Strng> {
+		self
+			.instructions
+			.read()
+			.expect("read lock")
+			.get(target)
+			.cloned()
+	}
+
+	/// Whether `fetch_instructions` can ask this target: MCP targets over HTTP (streamable or SSE).
+	/// A stdio process is the session's own connection, and OpenAPI targets have no instructions.
+	pub(crate) fn can_fetch_instructions(&self, target: &str) -> bool {
+		self.backend.targets.iter().any(|t| {
+			t.name.as_str() == target && matches!(t.spec, McpTargetSpec::Mcp(_) | McpTargetSpec::Sse(_))
+		})
+	}
+
+	/// Asks a target for its current instructions with a one-off `initialize` on a new connection,
+	/// then ends that upstream session. The session's own upstream connection is not touched, so
+	/// this works for sessions rebuilt from their ID on every request. `None` when the target
+	/// sends no instructions or cannot be asked (see `can_fetch_instructions`).
+	pub(crate) async fn fetch_instructions(
+		&self,
+		target: &str,
+		ctx: &IncomingRequestContext,
+		init: rmcp::model::InitializeRequest,
+	) -> Result<Option<String>, UpstreamError> {
+		let Some(tgt) = self
+			.backend
+			.targets
+			.iter()
+			.find(|t| t.name.as_str() == target)
+		else {
+			return Ok(None);
+		};
+		if !matches!(tgt.spec, McpTargetSpec::Mcp(_) | McpTargetSpec::Sse(_)) {
+			return Ok(None);
+		}
+		let transport = self
+			.setup_upstream(tgt)
+			.map_err(|e| UpstreamError::Unavailable(e.to_string()))?;
+		let result = async {
+			let mut stream = transport
+				.generic_stream(
+					target,
+					JsonRpcRequest::new(rmcp::model::RequestId::Number(0), init.into()),
+					ctx,
+				)
+				.await?;
+			while let Some(message) = futures_util::StreamExt::next(&mut stream).await {
+				match message? {
+					rmcp::model::ServerJsonRpcMessage::Response(r) => {
+						let rmcp::model::ServerResult::InitializeResult(ir) = r.result else {
+							return Err(UpstreamError::InvalidRequest(format!(
+								"target {target} answered initialize with an unexpected result"
+							)));
+						};
+						return Ok(ir.instructions.filter(|i| !i.is_empty()));
+					},
+					rmcp::model::ServerJsonRpcMessage::Error(e) => {
+						return Err(UpstreamError::Unavailable(format!(
+							"target {target} rejected initialize: {}",
+							e.error.message
+						)));
+					},
+					// Notifications or server requests before the response are not ours to answer.
+					_ => {},
+				}
+			}
+			Err(UpstreamError::Recv)
+		}
+		.await;
+		if let Err(e) = transport.delete(target, ctx).await {
+			debug!("failed to end instructions session for target {target}: {e}");
+		}
+		result
 	}
 
 	fn setup_upstream(&self, target: &McpTarget) -> Result<upstream::Upstream, mcp::Error> {
