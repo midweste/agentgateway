@@ -1985,6 +1985,12 @@ pub struct McpBackend {
 	/// agentgateway is typically not a browser-facing localhost MCP server.
 	#[serde(default, skip_serializing_if = "crate::serdes::is_default")]
 	pub dns_rebinding_protection: bool,
+	/// When set, tools whose input and output schemas together exceed this many bytes of JSON are
+	/// listed with a minimal input schema and no output schema when multiplexing. The full schemas
+	/// can be read as the `schema://<tool name>` resource. Unset by default: tools are listed as
+	/// the targets send them.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub tool_schema_inline_limit: Option<usize>,
 	/// Overrides for the MCP `serverInfo` and gateway instructions reported to clients on
 	/// `initialize`/`server/discover` when multiplexing multiple targets. Unset fields fall
 	/// back to the normal defaults.
