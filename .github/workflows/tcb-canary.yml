@@ -1,0 +1,55 @@
+# TCB fork only (branch tcb/patch-ci, never part of an upstream PR).
+# Canary: replays the TCB patches on tcb/main (upstream main + our PRs) onto the latest upstream
+# main every day and runs upstream's test suite, so a change upstream that breaks one of our
+# patches fails here (GitHub emails the failure) long before the next release. Pushes nothing.
+# Scheduled runs use this file from the fork's default branch (tcb/patch-ci).
+name: TCB canary
+
+on:
+  schedule:
+    - cron: "23 9 * * *"
+  push:
+    branches:
+      - "tcb/main"
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tcb-canary
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CI: true
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+    - name: Checkout tcb/main
+      uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      with:
+        ref: tcb/main
+        persist-credentials: false
+        fetch-depth: 0
+    - name: Replay TCB patches onto the latest upstream main
+      run: |
+        git remote add upstream https://github.com/agentgateway/agentgateway.git
+        git fetch --quiet upstream main
+        base="$(git merge-base HEAD upstream/main)"
+        echo "TCB patches (from $base):"
+        git log --oneline "$base..HEAD"
+        git -c user.name=tcb-canary -c user.email=tcb-canary@users.noreply.github.com \
+          rebase --onto upstream/main "$base"
+        echo "now on upstream $(git rev-parse --short upstream/main)"
+    - name: Set up Rust build cache
+      uses: ./.github/actions/rust-build-cache
+      with:
+        cache-key: tcb-canary
+        save: true
+    - name: Lint
+      run: make lint
+    - name: Test
+      run: make test
