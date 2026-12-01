@@ -30,6 +30,8 @@ jobs:
       uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       with:
         persist-credentials: false
+        # The build cache restores source mtimes from history.
+        fetch-depth: 0
     - name: Set version
       run: |
         base="${GITHUB_REF_NAME#tcb/v}"
@@ -38,10 +40,12 @@ jobs:
     - uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
       with:
         node-version-file: ui/.nvmrc
-    - name: Install Rust
-      uses: ./.github/actions/setup-rust
+    # Upstream's cache action (also installs the pinned Rust); reuses compiled dependencies across runs.
+    - name: Set up Rust build cache
+      uses: ./.github/actions/rust-build-cache
       with:
-        targets: ${{ env.TARGET }}
+        cache-key: tcb-release
+        save: true
     - name: Prepare Linux target
       run: |
         sudo apt-get update
