@@ -1,0 +1,70 @@
+# TCB fork only (branch tcb/patch-ci, never part of an upstream PR).
+# Builds the linux-amd64 binary for every push to a tcb/v* branch and publishes it as a
+# prerelease tcb-<version>-<run> with its sha256. Mirrors upstream release.yml's "build" job.
+# Tag names start with "tcb-" so they never match upstream's release trigger ("v*.*.*").
+name: TCB build
+
+on:
+  push:
+    branches:
+      - "tcb/v*"
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+
+concurrency:
+  group: tcb-build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CI: true
+  TARGET: x86_64-unknown-linux-musl
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+    - name: Checkout Repository
+      uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      with:
+        persist-credentials: false
+    - name: Set version
+      run: |
+        base="${GITHUB_REF_NAME#tcb/v}"
+        echo "VERSION=${base}-tcb.${GITHUB_RUN_NUMBER}" >> "$GITHUB_ENV"
+        echo "RELEASE_TAG=tcb-${base}-${GITHUB_RUN_NUMBER}" >> "$GITHUB_ENV"
+    - uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
+      with:
+        node-version-file: ui/.nvmrc
+    - name: Install Rust
+      uses: ./.github/actions/setup-rust
+      with:
+        targets: ${{ env.TARGET }}
+    - name: Prepare Linux target
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y musl-tools
+        rustup target add "$TARGET"
+    - name: Build
+      run: make build
+      env:
+        CARGO_BUILD_ARGS: "--target ${{ env.TARGET }}"
+    - name: Package
+      run: |
+        mkdir -p out
+        cp "target/$TARGET/release/agentgateway" out/agentgateway-linux-amd64
+        out/agentgateway-linux-amd64 --version
+        (cd out && sha256sum agentgateway-linux-amd64 > agentgateway-linux-amd64.sha256)
+        cat out/agentgateway-linux-amd64.sha256
+    - name: Publish prerelease
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        gh release create "$RELEASE_TAG" out/* \
+          --repo "$GITHUB_REPOSITORY" \
+          --target "$GITHUB_SHA" \
+          --prerelease \
+          --title "agentgateway $VERSION (TCB)" \
+          --notes "Built from ${GITHUB_REF_NAME} at ${GITHUB_SHA}: upstream ${GITHUB_REF_NAME#tcb/} plus TCB patches."
