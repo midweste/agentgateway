@@ -775,6 +775,60 @@ impl Session {
 								None,
 							);
 						}
+						if let Some(listed_name) = self.relay.schema_tool_name(&uri) {
+							let meta = rrr
+								.extensions
+								.get::<RequestMetaObject>()
+								.and_then(non_empty_meta)
+								.cloned();
+							let (target, tool) = Box::pin(self.relay.resolve_resource_name(
+								ResolveKind::Tool,
+								listed_name,
+								&ctx,
+								meta.as_ref(),
+							))
+							.await?;
+							let (target, tool) = (target.to_string(), tool.to_string());
+							log.non_atomic_mutate(|l| l.set_resource(target.clone(), uri.clone()));
+							// Only tools the caller may see have readable schemas.
+							Box::pin(self.authorize_with_ctx(
+								&target,
+								&mcp::guardrails::methods::RESOURCES_READ,
+								&mut rrr.params,
+								&mut rrr.extensions,
+								&mut ctx,
+								rbac::ResourceType::Tool(rbac::ResourceId::new(target.clone(), tool.clone())),
+								"tool",
+								listed_name,
+							))
+							.await?;
+							let Some(text) =
+								Box::pin(
+									self
+										.relay
+										.tool_schema(&target, &tool, listed_name, &ctx, meta.as_ref()),
+								)
+								.await?
+							else {
+								return Err(UpstreamError::InvalidRequest(format!(
+									"unknown tool {listed_name}"
+								)));
+							};
+							let contents = vec![
+								rmcp::model::ResourceContents::text(text, uri).with_mime_type("application/json"),
+							];
+							let response = ServerJsonRpcMessage::response(
+								rmcp::model::ReadResourceResult::new(contents).into(),
+								r.id.clone(),
+							);
+							return mcp::handler::messages_to_response(
+								r.id.clone(),
+								futures_util::stream::once(async move { Ok(response) }),
+								None,
+								mcp::handler::ctx_downstream_modern(&ctx),
+								None,
+							);
+						}
 						let (service_name, original_uri) = self.relay.parse_resource_uri(&uri)?;
 						log.non_atomic_mutate(|l| {
 							l.set_resource(service_name.to_string(), original_uri.to_string());
