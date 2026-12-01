@@ -775,6 +775,7 @@ impl TestBind {
 				session_idle_ttl: crate::mcp::DEFAULT_SESSION_IDLE_TTL,
 				sse_keep_alive: None,
 				dns_rebinding_protection,
+				tool_schema_inline_limit: None,
 				server: None,
 			},
 		);
@@ -822,6 +823,7 @@ impl TestBind {
 			Default::default(),
 			failure_mode,
 			vec![],
+			None,
 		)
 	}
 
@@ -857,6 +859,7 @@ impl TestBind {
 			prefix_mode,
 			FailureMode::FailClosed,
 			vec![],
+			None,
 		)
 	}
 
@@ -875,6 +878,26 @@ impl TestBind {
 			Default::default(),
 			FailureMode::FailClosed,
 			conditions,
+			None,
+		)
+	}
+
+	pub fn with_multiplex_mcp_backend_tool_schema_limit(
+		self,
+		name: &str,
+		servers: Vec<(&str, SocketAddr, bool)>,
+		policies: Vec<BackendTrafficPolicy>,
+		tool_schema_inline_limit: Option<usize>,
+	) -> Self {
+		self.with_multiplex_mcp_backend_options(
+			name,
+			servers,
+			true,
+			policies,
+			Default::default(),
+			FailureMode::FailClosed,
+			vec![],
+			tool_schema_inline_limit,
 		)
 	}
 
@@ -888,6 +911,7 @@ impl TestBind {
 		prefix_mode: crate::types::agent::McpPrefixMode,
 		failure_mode: FailureMode,
 		conditions: Vec<Option<Arc<crate::cel::Expression>>>,
+		tool_schema_inline_limit: Option<usize>,
 	) -> Self {
 		let b = Backend::MCP(
 			ResourceName::new(name.into(), "".into()),
@@ -920,6 +944,7 @@ impl TestBind {
 				session_idle_ttl: crate::mcp::DEFAULT_SESSION_IDLE_TTL,
 				sse_keep_alive: None,
 				dns_rebinding_protection: false,
+				tool_schema_inline_limit,
 				server: None,
 			},
 		);
